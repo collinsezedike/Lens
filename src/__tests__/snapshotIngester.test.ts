@@ -14,7 +14,7 @@ vi.mock('../pairsRegistry', () => ({
   getActivePairs: mockGetActivePairs,
 }))
 
-import { appendSnapshots, floorToMinute } from '../ingesters/snapshot'
+import { appendSnapshots, floorToMinute } from '../ingest/snapshot'
 
 describe('floorToMinute', () => {
   it('zeros seconds and milliseconds', () => {
@@ -82,6 +82,6 @@ describe('appendSnapshots', () => {
 
     await appendSnapshots()
 
-    expect(mockQuery.mock.calls[0][0]).toMatch(/ON CONFLICT \(pair, ts\) DO NOTHING/)
+    expect(mockQuery.mock.calls[0][0]).toMatch(/ON CONFLICT \(network, pair, ts\) DO NOTHING/)
   })
 })

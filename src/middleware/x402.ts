@@ -1,19 +1,24 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify'
 import { x402_payments_received_total } from '../metrics'
 import { checkQuota, recordUsage, parseCents, getQuotaConfig } from '../x402/metering'
+import { X402_NETWORK_LABEL, isX402Configured, getX402ResourceServer } from '../x402/network'
 import fp from 'fastify-plugin'
-// @ts-ignore — @x402 packages ship ESM-only types incompatible with commonjs moduleResolution
-import { x402ResourceServer, HTTPFacilitatorClient } from '@x402/core/server'
-// @ts-ignore
-import { ExactStellarScheme } from '@x402/stellar/exact/server'
+import { apiError } from '../errors'
+import './network' // declares req.network on the FastifyRequest type
 
-// Routes gated by x402 and their prices
-const GATED_ROUTES: Record<string, { price: string; description: string }> = {
-  '/price': { price: '$0.10', description: 'Unified SDEX+AMM price with VWAP and best route' },
-  '/pools': { price: '$0.05', description: 'AMM liquidity pool reserves and spot prices' },
-  '/candles': { price: '$0.05', description: 'OHLCV candle data for trading charts' },
-  '/graphql': { price: '$0.10', description: 'GraphQL queries for price data and market information' },
-}
+// One source of truth for the gated-route list and the path matcher (issue #677):
+// the cache layer reads the same definitions, so the two can never drift.
+// Re-exported here so existing imports from ./x402 keep working.
+import {
+  GATED_ROUTES,
+  matchesPathSegment,
+  matchGatedRoute,
+  paymentAddressFor,
+  type GatedRoute,
+} from '../x402/gating'
+
+export { GATED_ROUTES, matchesPathSegment, matchGatedRoute }
+export type { GatedRoute }
 
 /**
  * Fastify plugin that gates matching routes behind x402 USDC micropayments.
@@ -21,39 +26,38 @@ const GATED_ROUTES: Record<string, { price: string; description: string }> = {
  */
 async function x402Plugin(app: FastifyInstance) {
   // Read at plugin init time (not module load) so tests can inject env vars before app.register()
-  const PAYMENT_ADDRESS = process.env.ORACLE_PAYMENT_ADDRESS
-  const FACILITATOR_URL = process.env.X402_FACILITATOR_URL ?? 'https://facilitator.stellar.org'
-  const NETWORK = (process.env.STELLAR_NETWORK === 'mainnet' ? 'stellar:pubnet' : 'stellar:testnet') as string
+  const FACILITATOR_URL = process.env.X402_FACILITATOR_URL ?? 'https://x402.org/facilitator'
 
-  if (!PAYMENT_ADDRESS) {
+  if (!isX402Configured()) {
     app.log.warn('[oracle] ORACLE_PAYMENT_ADDRESS not set — x402 gating disabled')
     return
   }
 
-  const facilitatorClient = new HTTPFacilitatorClient({ url: FACILITATOR_URL })
-  const resourceServer: any = new x402ResourceServer(facilitatorClient)
-    .register(NETWORK as `${string}:${string}`, new ExactStellarScheme())
-
-  await resourceServer.initialize()
   app.log.info('[oracle] x402 payment gating enabled')
 
   app.addHook('preHandler', async (req: FastifyRequest, reply: FastifyReply) => {
-    // Gate GET requests on matching path prefixes, or POST requests to /graphql
-    const matchedRoute = Object.keys(GATED_ROUTES).find(prefix => {
-      const pathMatches = req.url.startsWith(prefix)
-      const methodAllowed = prefix === '/graphql' ? req.method === 'POST' : req.method === 'GET'
-      return pathMatches && methodAllowed
-    })
+    // Gate requests matching declared gated routes at path-segment boundaries
+    const routedPath = req.routeOptions?.url ?? req.url
+    const matchedRoute = matchGatedRoute(routedPath, req.method)
     if (!matchedRoute) return
 
-    const { price, description } = GATED_ROUTES[matchedRoute]
+    // Falls back to testnet when the network selector plugin isn't
+    // registered (e.g. isolated unit tests that build the app directly).
+    const network = req.network ?? 'testnet'
+    const paymentAddress = paymentAddressFor(network)
+    if (!paymentAddress) {
+      reply.status(402).send(apiError('unsupported', `x402 payments are not configured for network "${network}"`))
+      return
+    }
+
+    const { price, description } = matchedRoute
     const paymentHeader = req.headers['x-payment'] as string | undefined
 
     const requirements = {
       scheme: 'exact' as const,
       price,
-      network: NETWORK,
-      payTo: PAYMENT_ADDRESS,
+      network: X402_NETWORK_LABEL[network],
+      payTo: paymentAddress,
     }
 
     // No payment header — return 402 with requirements
@@ -61,7 +65,7 @@ async function x402Plugin(app: FastifyInstance) {
       reply.status(402).send({
         x402Version: 1,
         accepts: [requirements],
-        error: 'Payment required',
+        ...apiError('payment_required', 'Payment required'),
         description,
       })
       return
@@ -76,9 +80,10 @@ async function x402Plugin(app: FastifyInstance) {
         payload = JSON.parse(paymentHeader)
       }
 
+      const resourceServer = await getX402ResourceServer(network, FACILITATOR_URL)
       const result = await resourceServer.verify(payload, requirements)
       if (!result.isValid) {
-        reply.status(402).send({ error: 'Payment invalid', reason: result.invalidReason })
+        reply.status(402).send({ ...apiError('payment_invalid', 'Payment invalid'), reason: result.invalidReason })
         return
       }
 
@@ -96,14 +101,14 @@ async function x402Plugin(app: FastifyInstance) {
             await recordUsage(apiKeyId, parseCents(price))
           } else if (config.overagePolicy === 'charge_402') {
             reply.status(402).send({
-              error: 'Quota exceeded — additional payment required',
+              ...apiError('quota_exceeded', 'Quota exceeded — additional payment required'),
               policy: 'charge_402',
             })
             return
           } else {
             // default: block
             reply.status(402).send({
-              error: 'Quota exceeded',
+              ...apiError('quota_exceeded', 'Quota exceeded'),
               policy: 'block',
             })
             return
@@ -118,7 +123,7 @@ async function x402Plugin(app: FastifyInstance) {
         app.log.error({ err }, '[oracle] x402 settle error')
       })
     } catch (err) {
-      reply.status(402).send({ error: 'Payment verification failed', reason: (err as Error).message })
+      reply.status(402).send({ ...apiError('payment_verification_failed', 'Payment verification failed'), reason: (err as Error).message })
     }
   })
 }
