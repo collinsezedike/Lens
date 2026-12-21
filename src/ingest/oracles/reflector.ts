@@ -4,7 +4,7 @@
  * Polls Reflector on-chain oracle contract prices via Soroban RPC simulation
  * and provides price data for the /compare/:asset comparison endpoint.
  *
- * Issue: #104
+ * Issue: #104, #329
  */
 
 import {
@@ -17,21 +17,20 @@ import {
   nativeToScVal,
   Account,
 } from '@stellar/stellar-sdk'
-import { config } from '../../config'
+import { activeNetwork, getNetworkConfig, type NetworkName } from '../../config'
+import { getRpcServer } from '../../network/clients'
+import { createLogger } from '../../logger'
+import { fetchOk, fetchFailed, type FetchResult } from '../fetchResult'
+import { recordSourceFailure, clearSourceFailure } from '../sourceFailures'
+import type { OracleAdapter, OracleQuote } from './adapter'
 
-// Reflector oracle contract address — resolved per active network via config.
-// Set REFLECTOR_CONTRACT_ID_TESTNET / REFLECTOR_CONTRACT_ID_MAINNET (or the
-// legacy REFLECTOR_CONTRACT_ID fallback) in your environment.
-const REFLECTOR_CONTRACT_ID = config.oracle.reflectorContractId
+const log = createLogger('oracle:reflector')
+
+/** The oracle's key in the source-failure record. */
+export const REFLECTOR_SOURCE = 'reflector'
 
 // Ephemeral fee payer — simulation only, no real funds needed
 const FEE_PAYER = Keypair.random()
-
-let _rpc: SorobanRpc.Server | null = null
-function getRpc(): SorobanRpc.Server {
-  _rpc ??= new SorobanRpc.Server(config.rpc.url, { allowHttp: true })
-  return _rpc
-}
 
 export interface ReflectorPrice {
   asset: string
@@ -39,19 +38,46 @@ export interface ReflectorPrice {
   timestamp: number
 }
 
+/** Reflector implementation of the shared oracle adapter contract. */
+export const reflectorOracleAdapter: OracleAdapter = {
+  name: 'reflector',
+  isConfigured(network) {
+    return getNetworkConfig(network).oracle.enabled
+  },
+  getPrice(asset, network) {
+    return getCachedReflectorPrice(asset, network)
+  },
+}
+
 /**
- * Fetch the latest price for a given asset code from the Reflector oracle.
- * Returns null when the contract is unreachable or the asset is unknown.
+ * Fetch the latest price for a given asset code from the Reflector oracle on
+ * the given network (#329).
+ *
+ * - `{ ok: true, data: price }` — the oracle answered with a price.
+ * - `{ ok: true, data: null }` — there is genuinely nothing to read: no
+ *   Reflector deployment on this network, or the oracle has no price for the
+ *   asset.
+ * - `{ ok: false, error }` — the oracle could not be read (RPC unreachable,
+ *   simulation failed). Logged here; it used to be swallowed with no record
+ *   at all.
  */
-export async function fetchReflectorPrice(assetCode: string): Promise<ReflectorPrice | null> {
+export async function fetchReflectorPrice(
+  assetCode: string,
+  network: NetworkName = activeNetwork
+): Promise<FetchResult<ReflectorPrice | null>> {
+  const netConfig = getNetworkConfig(network)
+  // `oracle.enabled` already implies a non-empty reflectorContractId (config.ts),
+  // so this single check subsumes the contract-id guard.
+  if (!netConfig.oracle.enabled) return fetchOk(null)
+
   try {
-    const rpc = getRpc()
-    const contract = new Contract(REFLECTOR_CONTRACT_ID)
+    const rpc = getRpcServer(network)
+    const contract = new Contract(netConfig.oracle.reflectorContractId)
     const account = new Account(FEE_PAYER.publicKey(), '0')
 
     const tx = new TransactionBuilder(account, {
       fee: BASE_FEE,
-      networkPassphrase: config.network.passphrase,
+      networkPassphrase: netConfig.network.passphrase,
     })
       .addOperation(
         contract.call('lastprice', nativeToScVal(assetCode, { type: 'symbol' }))
@@ -60,42 +86,59 @@ export async function fetchReflectorPrice(assetCode: string): Promise<ReflectorP
       .build()
 
     const result = await rpc.simulateTransaction(tx)
-    if (!SorobanRpc.Api.isSimulationSuccess(result)) return null
+    if (!SorobanRpc.Api.isSimulationSuccess(result)) {
+      const detail = (result as { error?: unknown }).error
+      log.error({ asset: assetCode, network, error: detail }, 'reflector lastprice simulation failed')
+      return fetchFailed(new Error('Reflector lastprice simulation failed'))
+    }
 
     const raw = scValToNative((result as any).result?.retval) as {
       price?: bigint
       timestamp?: bigint
     } | null
 
-    if (!raw || raw.price === undefined) return null
+    if (!raw || raw.price === undefined) return fetchOk(null)
 
     // Reflector uses 14 decimal places of precision
     const price = Number(raw.price) / 1e14
 
-    return {
+    return fetchOk({
       asset: assetCode.toUpperCase(),
       price,
       timestamp: Number(raw.timestamp ?? 0),
-    }
-  } catch {
-    return null
+    })
+  } catch (err) {
+    log.error({ asset: assetCode, network, err }, 'failed to read reflector price')
+    return fetchFailed(err)
   }
 }
 
 // In-memory cache (60 s TTL) to avoid hammering RPC on every comparison request
-const _cache = new Map<string, { price: number; fetchedAt: number }>()
+const _cache = new Map<string, { quote: OracleQuote; fetchedAt: number }>()
 const CACHE_TTL_MS = 60_000
 
-export async function getCachedReflectorPrice(asset: string): Promise<number | null> {
-  const key = asset.toUpperCase()
+export async function getCachedReflectorPrice(
+  asset: string,
+  network: NetworkName = activeNetwork
+): Promise<OracleQuote | null> {
+  const key = `${network}:${asset.toUpperCase()}`
   const entry = _cache.get(key)
   if (entry && Date.now() - entry.fetchedAt < CACHE_TTL_MS) {
-    return entry.price
+    return entry.quote
   }
-  const fresh = await fetchReflectorPrice(key)
+  const fetched = await fetchReflectorPrice(asset, network)
+  if (!fetched.ok) {
+    // #329: the OracleAdapter contract still answers null, but the failure is
+    // recorded so it is retrievable (and on /status), not just logged.
+    recordSourceFailure(REFLECTOR_SOURCE, network, asset.toUpperCase(), fetched.error)
+    return null
+  }
+  clearSourceFailure(REFLECTOR_SOURCE, network, asset.toUpperCase())
+  const fresh = fetched.data
   if (fresh) {
-    _cache.set(key, { price: fresh.price, fetchedAt: Date.now() })
-    return fresh.price
+    const quote = { price: fresh.price, timestamp: fresh.timestamp }
+    _cache.set(key, { quote, fetchedAt: Date.now() })
+    return quote
   }
   return null
 }
